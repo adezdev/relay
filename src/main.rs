@@ -44,15 +44,19 @@ fn current_branch(dir: &Path) -> Result<Option<String>, String> {
     Ok((!name.is_empty()).then_some(name))
 }
 
-/// The commit at HEAD.
+/// How many commits the handoff lists under "Recent commits".
+const RECENT_COMMIT_LIMIT: usize = 5;
+
+/// A commit's short hash and subject line.
 #[derive(Debug, PartialEq)]
 struct Commit {
     short_hash: String,
     subject: String,
 }
 
-/// The commit checked out in `dir`, or `None` if there are no commits yet.
-fn current_commit(dir: &Path) -> Result<Option<Commit>, String> {
+/// The latest commits reachable from HEAD in `dir`, newest first, starting with
+/// HEAD itself. Empty if there are no commits yet.
+fn recent_commits(dir: &Path) -> Result<Vec<Commit>, String> {
     let run = |args: &[&str]| {
         git(dir)
             .args(args)
@@ -67,15 +71,18 @@ fn current_commit(dir: &Path) -> Result<Option<Commit>, String> {
     // With `--quiet`, exit code 1 means HEAD doesn't name a commit yet.
     let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
     if head.status.code() == Some(1) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if !head.status.success() {
         return Err(failure(&head.stderr));
     }
 
+    let max_count = format!("--max-count={RECENT_COMMIT_LIMIT}");
     let log = run(&[
         "log",
-        "-1",
+        &max_count,
+        // Never list a parent before its child, even if commit clocks disagree.
+        "--date-order",
         // `log.showSignature` would otherwise add lines to the output.
         "--no-show-signature",
         "--format=%h%x00%s",
@@ -86,16 +93,19 @@ fn current_commit(dir: &Path) -> Result<Option<Commit>, String> {
         return Err(failure(&log.stderr));
     }
 
-    let text = String::from_utf8_lossy(&log.stdout);
-    let (short_hash, subject) = text
-        .trim_end_matches(['\r', '\n'])
-        .split_once('\0')
-        .ok_or("could not read the Git commit: unexpected output from git log")?;
-
-    Ok(Some(Commit {
-        short_hash: short_hash.to_string(),
-        subject: subject.to_string(),
-    }))
+    String::from_utf8_lossy(&log.stdout)
+        .lines()
+        .map(|line| {
+            let (short_hash, subject) = line
+                .split_once('\0')
+                .ok_or("could not read the Git commit: unexpected output from git log")?;
+            Ok(Commit {
+                short_hash: short_hash.to_string(),
+                // A lone carriage return would start a new Markdown line.
+                subject: subject.replace('\r', " "),
+            })
+        })
+        .collect()
 }
 
 /// `text` as a Markdown inline code span, even if it contains backticks.
@@ -111,27 +121,42 @@ fn code_span(text: &str) -> String {
 /// The handoff for the repository containing `dir`.
 fn handoff(dir: &Path) -> Result<String, String> {
     let branch = current_branch(dir)?;
-    let commit = current_commit(dir)?;
-    Ok(render(branch.as_deref(), commit.as_ref()))
+    let commits = recent_commits(dir)?;
+    Ok(render(branch.as_deref(), &commits))
+}
+
+/// A commit as Markdown: its short hash, then its subject if it has one.
+fn describe(commit: &Commit) -> String {
+    let hash = code_span(&commit.short_hash);
+    if commit.subject.is_empty() {
+        hash
+    } else {
+        format!("{hash} {}", code_span(&commit.subject))
+    }
 }
 
 /// The handoff to fill in when switching AI coding assistants.
-fn render(branch: Option<&str>, commit: Option<&Commit>) -> String {
+///
+/// `commits` is newest first, starting with the commit at HEAD.
+fn render(branch: Option<&str>, commits: &[Commit]) -> String {
     let branch = match branch {
         Some(name) => format!("Branch: {}", code_span(name)),
         None => "Branch: none (detached HEAD)".to_string(),
     };
 
-    let commit = match commit {
-        Some(Commit {
-            short_hash,
-            subject,
-        }) if subject.is_empty() => format!("Commit: {}", code_span(short_hash)),
-        Some(Commit {
-            short_hash,
-            subject,
-        }) => format!("Commit: {} {}", code_span(short_hash), code_span(subject)),
+    let commit = match commits.first() {
+        Some(head) => format!("Commit: {}", describe(head)),
         None => "Commit: No commits yet".to_string(),
+    };
+
+    let recent = if commits.is_empty() {
+        "No recent commits".to_string()
+    } else {
+        commits
+            .iter()
+            .map(|commit| format!("- {}", describe(commit)))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
 
     // The blank line keeps Markdown from joining the two into one line.
@@ -146,6 +171,10 @@ fn render(branch: Option<&str>, commit: Option<&Commit>) -> String {
 {branch}
 
 {commit}
+
+### Recent commits
+
+{recent}
 
 ## Next steps
 
@@ -232,24 +261,33 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    /// The whole handoff with `state` under "Current state".
-    fn expected(state: &str) -> String {
+    /// The whole handoff with `state` under "Current state" and `recent` under
+    /// "Recent commits".
+    fn expected(state: &str, recent: &str) -> String {
         format!(
-            "# Handoff\n\n## Goal\n\n## Current state\n\n{state}\n\n## Next steps\n\n## Notes\n"
+            "# Handoff\n\n## Goal\n\n## Current state\n\n{state}\n\n\
+             ### Recent commits\n\n{recent}\n\n## Next steps\n\n## Notes\n"
         )
+    }
+
+    fn subjects(dir: &Path) -> Vec<String> {
+        let commits = recent_commits(dir).unwrap();
+        commits.into_iter().map(|commit| commit.subject).collect()
     }
 
     #[test]
     fn hands_off_the_latest_commit() {
         let dir = repo("committed", "main");
+        let first = short_head(&dir.0);
         commit(&dir.0, "Add the second thing");
         let hash = short_head(&dir.0);
 
         assert_eq!(
             handoff(&dir.0),
-            Ok(expected(&format!(
-                "Branch: `main`\n\nCommit: `{hash}` `Add the second thing`"
-            )))
+            Ok(expected(
+                &format!("Branch: `main`\n\nCommit: `{hash}` `Add the second thing`"),
+                &format!("- `{hash}` `Add the second thing`\n- `{first}` `initial`")
+            ))
         );
     }
 
@@ -263,9 +301,10 @@ mod tests {
 
         assert_eq!(
             handoff(&dir.0),
-            Ok(expected(&format!(
-                "Branch: none (detached HEAD)\n\nCommit: `{hash}` `initial`"
-            )))
+            Ok(expected(
+                &format!("Branch: none (detached HEAD)\n\nCommit: `{hash}` `initial`"),
+                &format!("- `{hash}` `initial`")
+            ))
         );
     }
 
@@ -275,8 +314,52 @@ mod tests {
 
         assert_eq!(
             handoff(&dir.0),
-            Ok(expected("Branch: `main`\n\nCommit: No commits yet"))
+            Ok(expected(
+                "Branch: `main`\n\nCommit: No commits yet",
+                "No recent commits"
+            ))
         );
+    }
+
+    #[test]
+    fn lists_recent_commits_newest_first() {
+        let dir = empty_repo("order", "main");
+        for subject in ["first", "second", "third"] {
+            commit(&dir.0, subject);
+        }
+
+        assert_eq!(subjects(&dir.0), ["third", "second", "first"]);
+    }
+
+    #[test]
+    fn lists_at_most_five_commits() {
+        let dir = empty_repo("limit", "main");
+        for subject in ["1", "2", "3", "4", "5", "6"] {
+            commit(&dir.0, subject);
+        }
+
+        assert_eq!(subjects(&dir.0), ["6", "5", "4", "3", "2"]);
+    }
+
+    #[test]
+    fn has_no_recent_commits_in_a_new_repository() {
+        let dir = empty_repo("empty-history", "main");
+
+        assert_eq!(recent_commits(&dir.0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn lists_only_the_history_of_a_detached_head() {
+        let dir = repo("detached-history", "main");
+        run_git(&dir.0, &["checkout", "--quiet", "--detach"]);
+        commit(&dir.0, "on detached HEAD");
+        let detached = short_head(&dir.0);
+        run_git(&dir.0, &["checkout", "--quiet", "-b", "other", "main"]);
+        commit(&dir.0, "on another branch");
+        // Return to the detached commit, which no branch contains.
+        run_git(&dir.0, &["checkout", "--quiet", &detached]);
+
+        assert_eq!(subjects(&dir.0), ["on detached HEAD", "initial"]);
     }
 
     #[test]
@@ -301,7 +384,8 @@ mod tests {
         assert_eq!(
             handoff(&dir.0),
             Ok(expected(
-                "Branch: ``` fix/`quoted` ```\n\nCommit: No commits yet"
+                "Branch: ``` fix/`quoted` ```\n\nCommit: No commits yet",
+                "No recent commits"
             ))
         );
     }
@@ -313,6 +397,8 @@ mod tests {
 
         let text = handoff(&dir.0).unwrap();
 
+        // Both the current commit and the list item are wrapped.
+        assert!(text.contains("``` Escape `code` <!-- here ```\n\n### Recent commits"));
         assert!(text.contains("``` Escape `code` <!-- here ```\n\n## Next steps"));
     }
 
@@ -347,15 +433,16 @@ mod tests {
     #[test]
     fn renders_the_branch_under_current_state() {
         assert_eq!(
-            render(Some("main"), None),
-            expected("Branch: `main`\n\nCommit: No commits yet")
+            render(Some("main"), &[]),
+            expected(
+                "Branch: `main`\n\nCommit: No commits yet",
+                "No recent commits"
+            )
         );
     }
 
     #[test]
     fn renders_detached_head_under_current_state() {
-        assert!(
-            render(None, None).contains("## Current state\n\nBranch: none (detached HEAD)\n\n")
-        );
+        assert!(render(None, &[]).contains("## Current state\n\nBranch: none (detached HEAD)\n\n"));
     }
 }
