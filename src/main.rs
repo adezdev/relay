@@ -47,7 +47,14 @@ fn current_branch(dir: &Path) -> Result<Option<String>, String> {
 /// The handoff to fill in when switching AI coding assistants.
 fn render(branch: Option<&str>) -> String {
     let state = match branch {
-        Some(name) => format!("Branch: `{name}`"),
+        Some(name) => {
+            if name.contains('`') {
+                let fence = "`".repeat(name.matches('`').count() + 1);
+                format!("Branch: {fence} {name} {fence}")
+            } else {
+                format!("Branch: `{name}`")
+            }
+        }
         None => "Branch: none (detached HEAD)".to_string(),
     };
 
