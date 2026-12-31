@@ -1,4 +1,4 @@
-//! `--output`, tested by running the program.
+//! Output and error messages, tested by running the program.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -236,4 +236,60 @@ fn help_describes_output_and_writes_nothing() {
     let text = String::from_utf8(help.stdout).unwrap();
     assert!(text.contains("  --output <path>  Save the handoff to a new file"));
     assert_eq!(names(&fixture.repo), [".git"]);
+}
+
+#[test]
+fn exits_cleanly_if_stdout_cannot_be_written() {
+    let fixture = Fixture::new("closed-stdout");
+
+    for args in [&[][..], &["--help"], &["--version"]] {
+        // With the reading end already closed, every write fails.
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = isolated(env!("CARGO_BIN_EXE_relay"), &fixture.repo)
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+
+        let error = failure(output, 1);
+        assert!(
+            error.starts_with("relay: could not write to standard output: "),
+            "{error}"
+        );
+        assert!(!error.contains("panicked"), "{error}");
+    }
+}
+
+// Git allows these in branch names, though not ASCII control characters.
+#[test]
+fn escapes_control_characters_in_branch_names() {
+    let fixture = Fixture::new("branch-controls");
+    let status = isolated("git", &fixture.repo)
+        .args(["symbolic-ref", "HEAD", "refs/heads/a\u{9b}\u{202e}b"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let output = relay(&fixture.repo, &[]);
+
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(r"Branch: `a\u{9b}\u{202e}b`"), "{text}");
+    assert!(!text.contains(['\u{9b}', '\u{202e}']));
+}
+
+// Git repeats a bad setting in its error message, without removing these.
+#[test]
+fn escapes_control_characters_in_git_errors() {
+    let fixture = Fixture::new("error-controls");
+    let config = fixture.repo.join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str("[core]\n\tfilemode = \"\u{9b}\u{202e}\"\n");
+    fs::write(&config, text).unwrap();
+
+    let error = failure(relay(&fixture.repo, &[]), 1);
+
+    assert!(error.contains(r"\u{9b}\u{202e}"), "{error}");
+    assert!(!error.contains(['\u{9b}', '\u{202e}']), "{error}");
 }

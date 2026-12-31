@@ -89,7 +89,7 @@ fn main() -> ExitCode {
     let request = match parse_args(std::env::args_os().skip(1)) {
         Ok(request) => request,
         Err(message) => {
-            eprintln!("relay: {message}\nRun `relay --help` for usage.");
+            report(&format!("{message}\nRun `relay --help` for usage."));
             // The usual exit code for a command line that can't be understood.
             return ExitCode::from(2);
         }
@@ -106,16 +106,27 @@ fn main() -> ExitCode {
             })
         }
     };
-    match output {
-        Ok(text) => {
-            print!("{text}");
-            ExitCode::SUCCESS
-        }
+    let written = output.and_then(|text| {
+        // Unlike `print!`, this doesn't panic if stdout is closed.
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("could not write to standard output: {error}"))
+    });
+    match written {
+        Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("relay: {message}");
+            report(&message);
             ExitCode::FAILURE
         }
     }
+}
+
+/// Prints an error to stderr. If that fails too there's nowhere left to say so,
+/// and the exit code still reports the failure.
+fn report(message: &str) {
+    let _ = writeln!(io::stderr(), "relay: {message}");
 }
 
 /// Writes `text` to a new file at `path`, failing if anything is already there,
@@ -228,7 +239,33 @@ fn git(dir: &Path) -> Command {
     command
 }
 
-/// The branch checked out in `dir`, or `None` if HEAD is detached.
+/// The message for a `git` command that failed, with what it wrote to stderr.
+///
+/// Git can repeat repository text there, so it's made printable. Line breaks are
+/// kept and tabs become spaces, so that Git's advice stays readable.
+fn git_failure(context: &str, stderr: &[u8]) -> String {
+    let lines = stderr
+        .trim_ascii()
+        .split(|&byte| byte == b'\n')
+        .map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            // Backslashes are left alone, since Git's messages can hold paths.
+            line.split(|&byte| byte == b'\\')
+                .map(|part| {
+                    part.split(|&byte| byte == b'\t')
+                        .map(printable)
+                        .collect::<Vec<_>>()
+                        .join("    ")
+                })
+                .collect::<Vec<_>>()
+                .join("\\")
+        })
+        .collect::<Vec<_>>();
+    format!("{context}: {}", lines.join("\n"))
+}
+
+/// The branch checked out in `dir`, already made printable, or `None` if HEAD
+/// is detached.
 fn current_branch(dir: &Path) -> Result<Option<String>, String> {
     let output = git(dir)
         .args(["branch", "--show-current"])
@@ -236,13 +273,12 @@ fn current_branch(dir: &Path) -> Result<Option<String>, String> {
         .map_err(|error| format!("could not run git: {error}"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("could not read the Git branch: {}", stderr.trim()));
+        return Err(git_failure("could not read the Git branch", &output.stderr));
     }
 
     // Git prints nothing when HEAD is detached.
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok((!name.is_empty()).then_some(name))
+    let name = output.stdout.trim_ascii();
+    Ok((!name.is_empty()).then(|| printable(name)))
 }
 
 /// The name of the repository containing `dir`, already made printable.
@@ -258,10 +294,9 @@ fn project_name(dir: &Path) -> Result<String, String> {
             .output()
             .map_err(|error| format!("could not run git: {error}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "could not read the Git repository root: {}",
-                stderr.trim()
+            return Err(git_failure(
+                "could not read the Git repository root",
+                &output.stderr,
             ));
         }
         Ok(output.stdout)
@@ -310,10 +345,7 @@ fn recent_commits(dir: &Path) -> Result<Vec<Commit>, String> {
             .output()
             .map_err(|error| format!("could not run git: {error}"))
     };
-    let failure = |stderr: &[u8]| {
-        let stderr = String::from_utf8_lossy(stderr);
-        format!("could not read the Git commit: {}", stderr.trim())
-    };
+    let failure = |stderr: &[u8]| git_failure("could not read the Git commit", stderr);
 
     // With `--quiet`, exit code 1 means HEAD doesn't name a commit yet.
     let head = run(&["rev-parse", "--verify", "--quiet", "HEAD"])?;
@@ -373,10 +405,9 @@ fn working_tree(dir: &Path) -> Result<Option<WorkingTree>, String> {
             .output()
             .map_err(|error| format!("could not run git: {error}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "could not read the Git working tree: {}",
-                stderr.trim()
+            return Err(git_failure(
+                "could not read the Git working tree",
+                &output.stderr,
             ));
         }
         Ok(output.stdout)
@@ -1122,6 +1153,16 @@ mod tests {
         let text = handoff(&dir.0, &Notes::default()).unwrap();
         assert!(text.contains(&format!("`{escaped}`")));
         assert!(!text.contains(['\x1b', '\r', '\x07', '\t', '\u{9b}', '\u{202e}']));
+    }
+
+    #[test]
+    fn makes_control_characters_in_git_diagnostics_visible() {
+        let stderr = b"fatal: a\x1b[31m\rb\xc2\x9b\xe2\x80\xae\xff C:\\dir\r\n\tgit config\n";
+
+        assert_eq!(
+            git_failure("failed", stderr),
+            "failed: fatal: a\\u{1b}[31m\\rb\\u{9b}\\u{202e}\\xff C:\\dir\n    git config"
+        );
     }
 
     fn parse(args: &[&str]) -> Result<Request, String> {

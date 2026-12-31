@@ -4,8 +4,10 @@ relay prints a markdown handoff for the git repository you're in, for when you s
 
 ## requirements
 
-- git 2.31 or newer on your `PATH`
-- to build: rust 1.85 or newer, with cargo (the minimum comes from the 2024 edition and hasn't been tested)
+- git on your `PATH`
+- to build: a rust toolchain with cargo that supports the 2024 edition
+
+the versions relay has been tested with are listed under [platform status](#platform-status). older ones haven't been tested.
 
 ## install from source
 
@@ -95,9 +97,8 @@ values can't be blank or start with `--`. write `--goal text`, not `--goal=text`
 | code | meaning |
 | --- | --- |
 | `0` | success |
-| `1` | the handoff couldn't be created or saved: not a git repository, git missing or failing, the output file exists, and so on |
+| `1` | the handoff couldn't be created, saved, or printed: not a git repository, git missing or failing, the output file exists, standard output closed early, and so on |
 | `2` | invalid command line |
-| `101` | writing to standard output failed, for example because the reading end of a pipe had closed. relay currently panics here. |
 
 ## saving without overwriting
 
@@ -118,18 +119,25 @@ a handoff saved inside the repository will show up as an untracked file in later
 
 **what's not in the report:** file contents, diffs, commit bodies, author names, and remote urls.
 
-**what git does:** relay runs your installed `git`. to work out what changed, git may read the contents of your files, and it may run helpers named in your git configuration, such as clean or process filters and filesystem monitors. relay doesn't include their contents or output in the report, though a helper can affect which files git lists, and git's error messages are passed through to you. those helpers run with your permissions and can do anything you can, including using the network.
+**what git does:** relay runs your installed `git`. to work out what changed, git may read the contents of your files, and it may run helpers named in your git configuration, such as clean or process filters and filesystem monitors. relay doesn't include their contents or output in the report, though a helper can affect which files git lists, and git's error messages are passed on to you. those helpers run with your permissions and can do anything you can, including using the network.
 
 **don't run relay in a repository whose git configuration you don't trust.** it is not a sandbox.
 
 relay itself makes no network requests. it ignores `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE`; other git settings still apply.
 
-text from the repository is formatted as inline code, with control and text-reordering characters escaped. this does not stop an ai assistant from treating a filename or commit subject as an instruction.
+text from the repository is formatted as inline code, with control and text-reordering characters escaped. git's error messages are escaped the same way, except that line breaks are kept, tabs become spaces, and backslashes are left as they are. this does not stop an ai assistant from treating a filename or commit subject as an instruction.
 
 ## platform status
 
-as of version 0.1.0:
+as of version 1.0.0:
 
-- **windows:** all 53 tests pass on windows 11.
-- **linux:** all 52 tests for this platform pass locally under wsl (arch linux). testing on a native linux system is still pending, and the ci workflow for both platforms hasn't run yet.
-- **macos:** not tested.
+| platform | toolchain | result |
+| --- | --- | --- |
+| windows 11 | rust 1.100.1, git 2.56.1 | all 57 tests pass |
+| arch linux under wsl | rust 1.99.1, git 2.56.1 | all 56 tests for this platform pass |
+
+testing on a native linux system is still pending, the github actions workflow hasn't run yet, and macos isn't tested.
+
+## license
+
+[mit](LICENSE)
