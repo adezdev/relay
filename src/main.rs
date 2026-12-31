@@ -1,5 +1,7 @@
 use std::ffi::OsString;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "\
@@ -8,10 +10,11 @@ Print a handoff for the Git repository in the current directory.
 Usage: relay [OPTIONS]
 
 Options:
-  --goal <text>  Fill in the Goal section
-  --next <text>  Add an item to Next steps (repeatable)
-  --help         Print this help
-  --version      Print the version
+  --goal <text>    Fill in the Goal section
+  --next <text>    Add an item to Next steps (repeatable)
+  --output <path>  Save the handoff to a new file instead of printing it
+  --help           Print this help
+  --version        Print the version
 ";
 
 /// What the user wrote for the handoff, already made printable.
@@ -24,7 +27,11 @@ struct Notes {
 /// What the command line asks for.
 #[derive(Debug, PartialEq)]
 enum Request {
-    Handoff(Notes),
+    /// Print the handoff, or save it to `output` if that's given.
+    Handoff {
+        notes: Notes,
+        output: Option<PathBuf>,
+    },
     Help,
     Version,
 }
@@ -34,6 +41,7 @@ enum Request {
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Request, String> {
     let mut args = args.into_iter();
     let mut notes = Notes::default();
+    let mut output = None;
     while let Some(arg) = args.next() {
         // A value that looks like an option means the real value was left out.
         let mut value = |option: &str| {
@@ -41,22 +49,28 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Request, Strin
                 .next()
                 .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
                 .ok_or_else(|| format!("{option} needs a value"))?;
-            let text = printable(value.as_encoded_bytes());
             if value.to_string_lossy().trim().is_empty() {
                 return Err(format!("{option} needs a value that isn't blank"));
             }
-            Ok(text)
+            Ok(value)
         };
+        let text = |value: OsString| printable(value.as_encoded_bytes());
 
         match arg.to_str() {
             Some("--help") => return Ok(Request::Help),
             Some("--version") => return Ok(Request::Version),
             Some("--goal") => {
-                if notes.goal.replace(value("--goal")?).is_some() {
+                if notes.goal.replace(text(value("--goal")?)).is_some() {
                     return Err("--goal can only be given once".to_string());
                 }
             }
-            Some("--next") => notes.next.push(value("--next")?),
+            Some("--next") => notes.next.push(text(value("--next")?)),
+            Some("--output") => {
+                // The path is used as given, so it isn't made printable here.
+                if output.replace(PathBuf::from(value("--output")?)).is_some() {
+                    return Err("--output can only be given once".to_string());
+                }
+            }
             _ => {
                 let kind = if arg.as_encoded_bytes().starts_with(b"-") {
                     "unknown option"
@@ -68,7 +82,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Request, Strin
             }
         }
     }
-    Ok(Request::Handoff(notes))
+    Ok(Request::Handoff { notes, output })
 }
 
 fn main() -> ExitCode {
@@ -84,7 +98,13 @@ fn main() -> ExitCode {
     let output = match request {
         Request::Help => Ok(HELP.to_string()),
         Request::Version => Ok(format!("relay {}\n", env!("CARGO_PKG_VERSION"))),
-        Request::Handoff(notes) => handoff(Path::new("."), &notes),
+        Request::Handoff { notes, output } => {
+            handoff(Path::new("."), &notes).and_then(|text| match output {
+                // Nothing is printed once the handoff is in the file.
+                Some(path) => save(&path, &text).map(|()| String::new()),
+                None => Ok(text),
+            })
+        }
     };
     match output {
         Ok(text) => {
@@ -96,6 +116,46 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Writes `text` to a new file at `path`, failing if anything is already there,
+/// including a symlink that leads nowhere. Parent directories aren't created.
+fn save(path: &Path, text: &str) -> Result<(), String> {
+    // `create_new` checks and creates in one step, so nothing can slip between.
+    let file = File::create_new(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            format!("{} already exists, so it was left unchanged", shown(path))
+        } else {
+            format!("could not create {}: {error}", shown(path))
+        }
+    })?;
+    write_new(file, path, text.as_bytes())
+}
+
+/// Fills the file just created at `path`. If that fails, removes the file so
+/// that a partial handoff isn't mistaken for a whole one.
+fn write_new(mut file: impl Write, path: &Path, contents: &[u8]) -> Result<(), String> {
+    let Err(error) = file.write_all(contents).and_then(|()| file.flush()) else {
+        return Ok(());
+    };
+    // Windows can't remove a file that's still open.
+    drop(file);
+    let mut message = format!("could not write {}: {error}", shown(path));
+    if let Err(error) = fs::remove_file(path) {
+        message.push_str(&format!("; the incomplete file is still there: {error}"));
+    }
+    Err(message)
+}
+
+/// `path` made printable for a message.
+fn shown(path: &Path) -> String {
+    // On Windows `\` separates directories, so it isn't doubled like one in a name.
+    path.as_os_str()
+        .as_encoded_bytes()
+        .split(|&byte| cfg!(windows) && byte == b'\\')
+        .map(printable)
+        .collect::<Vec<_>>()
+        .join("\\")
 }
 
 /// A `git` command that runs in `dir`.
@@ -1012,6 +1072,13 @@ mod tests {
         parse_args(args.iter().map(OsString::from))
     }
 
+    fn handoff_request(notes: Notes, output: Option<&str>) -> Request {
+        Request::Handoff {
+            notes,
+            output: output.map(PathBuf::from),
+        }
+    }
+
     fn notes(goal: Option<&str>, next: &[&str]) -> Notes {
         Notes {
             goal: goal.map(str::to_string),
@@ -1021,14 +1088,17 @@ mod tests {
 
     #[test]
     fn parses_no_arguments_as_an_empty_handoff() {
-        assert_eq!(parse(&[]), Ok(Request::Handoff(Notes::default())));
+        assert_eq!(parse(&[]), Ok(handoff_request(Notes::default(), None)));
     }
 
     #[test]
     fn parses_a_goal_and_next_steps_in_order() {
         assert_eq!(
             parse(&["--next", "one", "--goal", "ship it", "--next", "- two"]),
-            Ok(Request::Handoff(notes(Some("ship it"), &["one", "- two"])))
+            Ok(handoff_request(
+                notes(Some("ship it"), &["one", "- two"]),
+                None
+            ))
         );
     }
 
@@ -1084,6 +1154,64 @@ mod tests {
     }
 
     #[test]
+    fn parses_an_output_path_as_given() {
+        let path = r"out dir\a `b`.md";
+
+        assert_eq!(
+            parse(&["--output", path, "--goal", "x"]),
+            Ok(handoff_request(notes(Some("x"), &[]), Some(path)))
+        );
+    }
+
+    #[test]
+    fn rejects_bad_output_arguments() {
+        let missing = Err("--output needs a value".to_string());
+        assert_eq!(parse(&["--output"]), missing);
+        assert_eq!(parse(&["--output", "--help"]), missing);
+        for value in ["", "  "] {
+            assert_eq!(
+                parse(&["--output", value]),
+                Err("--output needs a value that isn't blank".to_string())
+            );
+        }
+        assert_eq!(
+            parse(&["--output", "a", "--output", "b"]),
+            Err("--output can only be given once".to_string())
+        );
+    }
+
+    /// A writer that takes a few bytes and then fails, like a full disk.
+    struct FullDisk(File);
+
+    impl Write for FullDisk {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            if self.0.metadata()?.len() > 0 {
+                return Err(io::Error::other("disk full"));
+            }
+            self.0.write(&buffer[..buffer.len().min(4)])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn removes_the_new_file_if_writing_it_fails() {
+        let dir = TempDir::new("full-disk");
+        let path = dir.0.join("handoff.md");
+        let file = FullDisk(File::create_new(&path).unwrap());
+
+        let error = write_new(file, &path, b"# Handoff\n").unwrap_err();
+
+        assert_eq!(
+            error,
+            format!("could not write {}: disk full", shown(&path))
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn renders_user_text_literally() {
         let request = parse(&[
             "--goal",
@@ -1091,7 +1219,7 @@ mod tests {
             "--next",
             "<!-- [link](x) \x1b[31m\u{202e}",
         ]);
-        let Ok(Request::Handoff(notes)) = request else {
+        let Ok(Request::Handoff { notes, .. }) = request else {
             panic!("{request:?}");
         };
 
