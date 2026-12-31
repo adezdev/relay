@@ -4,6 +4,7 @@ version = "1.0.0"
 edition = "2024"
 description = "Local Git handoffs for AI coding assistants."
 license = "MIT"
+repository = "https://github.com/adezdev/relay"
 readme = "readme.md"
 
 [dependencies]

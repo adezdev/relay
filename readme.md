@@ -9,11 +9,15 @@ relay prints a markdown handoff for the git repository you're in, for when you s
 
 the versions relay has been tested with are listed under [platform status](#platform-status). older ones haven't been tested.
 
+## download
+
+[releases](https://github.com/adezdev/relay/releases) have binaries for windows x86_64 and linux x86_64, with sha-256 checksums. unpack one and put `relay` somewhere on your `PATH`.
+
 ## install from source
 
-from the root of a copy of this source:
-
 ```sh
+git clone https://github.com/adezdev/relay.git
+cd relay
 cargo install --path . --locked
 ```
 
@@ -136,7 +140,7 @@ as of version 1.0.0:
 | windows 11 | rust 1.100.1, git 2.56.1 | all 57 tests pass |
 | arch linux under wsl | rust 1.99.1, git 2.56.1 | all 56 tests for this platform pass |
 
-testing on a native linux system is still pending, the github actions workflow hasn't run yet, and macos isn't tested.
+those are local results. [github actions](https://github.com/adezdev/relay/actions) checks formatting, clippy, and tests on windows and linux. macos isn't tested.
 
 ## license
 
