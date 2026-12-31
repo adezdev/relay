@@ -141,7 +141,9 @@ fn save(path: &Path, text: &str) -> Result<(), String> {
     }
     // `create_new` checks and creates in one step, so nothing can slip between.
     let file = File::create_new(path).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
+        // Windows doesn't report a directory in the way as `AlreadyExists`. This
+        // look only chooses the message: `create_new` has already refused.
+        if error.kind() == io::ErrorKind::AlreadyExists || path.symlink_metadata().is_ok() {
             format!("{} already exists, so it was left unchanged", shown(path))
         } else {
             format!("could not create {}: {error}", shown(path))

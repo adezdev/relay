@@ -115,6 +115,59 @@ fn leaves_an_existing_file_or_directory_alone() {
     assert!(names(&fixture.repo.join("folder")).is_empty());
 }
 
+// Regression test: Windows reports a directory as "access denied" or "path not
+// found", which relay once passed on.
+#[test]
+fn says_that_an_output_directory_already_exists() {
+    let fixture = Fixture::new("directory");
+    let src = fixture.repo.join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("keep"), "keep me").unwrap();
+
+    for path in ["src", "src/", "."] {
+        let error = failure(relay(&fixture.repo, &["--output", path]), 1);
+        assert_eq!(
+            error,
+            format!("relay: {path} already exists, so it was left unchanged\n")
+        );
+    }
+    assert_eq!(names(&fixture.repo), [".git", "src"]);
+    assert_eq!(names(&src), ["keep"]);
+    assert_eq!(fs::read(src.join("keep")).unwrap(), b"keep me");
+}
+
+// A junction is a link to Rust, not a directory, even though it leads to one.
+// Unlike a symlink, any account can make one.
+#[cfg(windows)]
+#[test]
+fn says_that_an_output_junction_already_exists() {
+    let fixture = Fixture::new("junction");
+    let target = fixture.root.join("target");
+    fs::create_dir(&target).unwrap();
+    let status = isolated("cmd", &fixture.repo)
+        .args(["/c", "mklink", "/J", "junction", r"..\target"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // The second time round, the junction leads nowhere.
+    for _ in 0..2 {
+        let error = failure(relay(&fixture.repo, &["--output", "junction"]), 1);
+        assert_eq!(
+            error,
+            "relay: junction already exists, so it was left unchanged\n"
+        );
+        let link = fixture.repo.join("junction");
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+        if target.exists() {
+            assert!(names(&target).is_empty());
+            fs::remove_dir(&target).unwrap();
+        }
+    }
+    assert!(!target.exists());
+}
+
 /// Makes a symlink to a file, or returns `false` if this account may not.
 fn symlink(target: &Path, link: &Path) -> bool {
     #[cfg(unix)]
