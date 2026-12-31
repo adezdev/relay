@@ -88,6 +88,7 @@ fn saves_exactly_what_would_be_printed() {
     assert!(saved.status.success());
     assert_eq!(saved.stdout, b"");
     assert_eq!(saved.stderr, b"");
+    assert!(fs::metadata(fixture.repo.join("h.md")).unwrap().is_file());
     assert_eq!(fs::read(fixture.repo.join("h.md")).unwrap(), printed.stdout);
     assert!(
         String::from_utf8(printed.stdout)
@@ -151,6 +152,37 @@ fn does_not_write_through_a_symlink() {
     }
     assert_eq!(fs::read(&target).unwrap(), b"keep me");
     assert!(!missing.exists());
+}
+
+// Only destinations that are harmless to open, in case the check ever fails.
+#[cfg(windows)]
+#[test]
+fn refuses_windows_devices() {
+    let fixture = Fixture::new("devices");
+
+    for path in ["NUL", "NUL.txt", r"\\.\relay-test-no-such-device"] {
+        let error = failure(relay(&fixture.repo, &["--output", path]), 1);
+        assert_eq!(
+            error,
+            format!("relay: {path} names a Windows device, not a file, so nothing was written\n")
+        );
+    }
+    assert_eq!(names(&fixture.repo), [".git"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn treats_windows_device_names_as_ordinary_files_on_unix() {
+    let fixture = Fixture::new("unix-names");
+
+    let output = relay(&fixture.repo, &["--output", "NUL.txt"]);
+
+    assert!(output.status.success());
+    assert!(
+        fs::metadata(fixture.repo.join("NUL.txt"))
+            .unwrap()
+            .is_file()
+    );
 }
 
 #[test]

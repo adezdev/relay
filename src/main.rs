@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -120,7 +120,14 @@ fn main() -> ExitCode {
 
 /// Writes `text` to a new file at `path`, failing if anything is already there,
 /// including a symlink that leads nowhere. Parent directories aren't created.
+/// Windows devices are refused without being opened.
 fn save(path: &Path, text: &str) -> Result<(), String> {
+    if names_device(path) {
+        return Err(format!(
+            "{} names a Windows device, not a file, so nothing was written",
+            shown(path)
+        ));
+    }
     // `create_new` checks and creates in one step, so nothing can slip between.
     let file = File::create_new(path).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
@@ -132,19 +139,68 @@ fn save(path: &Path, text: &str) -> Result<(), String> {
     write_new(file, path, text.as_bytes())
 }
 
-/// Fills the file just created at `path`. If that fails, removes the file so
-/// that a partial handoff isn't mistaken for a whole one.
+/// Whether `path` leads to a Windows device, such as `NUL` or `\\.\COM1`,
+/// judging by the path alone.
+#[cfg(windows)]
+fn names_device(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+
+    // Reserved names. Some versions of Windows also reserve them when an
+    // extension follows, so `NUL.txt` is refused too.
+    let reserved = path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        let stem = name.split(['.', ':']).next().unwrap_or_default();
+        let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+        let numbered = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || numbered.is_some_and(|number| {
+                let mut digits = number.chars();
+                matches!(digits.next(), Some('0'..='9' | '¹' | '²' | '³'))
+                    && digits.next().is_none()
+            })
+    });
+    // The prefix of an NT path, which Windows would pass through untouched.
+    if reserved || path.as_os_str().as_encoded_bytes().starts_with(br"\??\") {
+        return true;
+    }
+
+    // Ask how Windows itself reads the path. This doesn't open anything.
+    let full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(Component::Prefix(prefix)) = full.components().next() else {
+        return false;
+    };
+    // A share with one of these names holds pipes or mailslots, not files.
+    let special = |share: &std::ffi::OsStr| {
+        share.eq_ignore_ascii_case("pipe") || share.eq_ignore_ascii_case("mailslot")
+    };
+    match prefix.kind() {
+        Prefix::DeviceNS(_) => true,
+        // `\\?\` also reaches ordinary volumes by their ID.
+        Prefix::Verbatim(name) => !name.as_encoded_bytes().starts_with(b"Volume{"),
+        Prefix::UNC(_, share) | Prefix::VerbatimUNC(_, share) => special(share),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+    }
+}
+
+/// Only Windows has device names to guard against: elsewhere `create_new`
+/// already refuses a device, because it exists.
+#[cfg(not(windows))]
+fn names_device(_: &Path) -> bool {
+    false
+}
+
+/// Fills the file just created at `path`. A failure leaves the file in place:
+/// removing it by path could remove something that has since replaced it.
 fn write_new(mut file: impl Write, path: &Path, contents: &[u8]) -> Result<(), String> {
     let Err(error) = file.write_all(contents).and_then(|()| file.flush()) else {
         return Ok(());
     };
-    // Windows can't remove a file that's still open.
-    drop(file);
-    let mut message = format!("could not write {}: {error}", shown(path));
-    if let Err(error) = fs::remove_file(path) {
-        message.push_str(&format!("; the incomplete file is still there: {error}"));
-    }
-    Err(message)
+    Err(format!(
+        "could not write {}: {error}\nThe file may be incomplete. Inspect it before using or removing it.",
+        shown(path)
+    ))
 }
 
 /// `path` made printable for a message.
@@ -1181,14 +1237,19 @@ mod tests {
     }
 
     /// A writer that takes a few bytes and then fails, like a full disk.
-    struct FullDisk(File);
+    /// `meanwhile` runs just before the failure.
+    struct FullDisk<F: FnMut()> {
+        file: File,
+        meanwhile: F,
+    }
 
-    impl Write for FullDisk {
+    impl<F: FnMut()> Write for FullDisk<F> {
         fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-            if self.0.metadata()?.len() > 0 {
+            if self.file.metadata()?.len() > 0 {
+                (self.meanwhile)();
                 return Err(io::Error::other("disk full"));
             }
-            self.0.write(&buffer[..buffer.len().min(4)])
+            self.file.write(&buffer[..buffer.len().min(4)])
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -1197,18 +1258,120 @@ mod tests {
     }
 
     #[test]
-    fn removes_the_new_file_if_writing_it_fails() {
+    fn keeps_the_incomplete_file_if_writing_it_fails() {
         let dir = TempDir::new("full-disk");
         let path = dir.0.join("handoff.md");
-        let file = FullDisk(File::create_new(&path).unwrap());
+        let file = FullDisk {
+            file: File::create_new(&path).unwrap(),
+            meanwhile: || {},
+        };
 
         let error = write_new(file, &path, b"# Handoff\n").unwrap_err();
 
         assert_eq!(
             error,
-            format!("could not write {}: disk full", shown(&path))
+            format!(
+                "could not write {}: disk full\nThe file may be incomplete. \
+                 Inspect it before using or removing it.",
+                shown(&path)
+            )
         );
-        assert!(!path.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"# Ha");
+        // Trying again must not overwrite what was left.
+        assert!(save(&path, "again").unwrap_err().contains("already exists"));
+        assert_eq!(fs::read(&path).unwrap(), b"# Ha");
+    }
+
+    // Regression test: a failed write once removed whatever was at the path.
+    #[test]
+    fn leaves_a_replacement_alone_if_writing_fails() {
+        let dir = TempDir::new("replaced");
+        let path = dir.0.join("handoff.md");
+        let file = FullDisk {
+            file: File::create_new(&path).unwrap(),
+            meanwhile: || {
+                fs::rename(&path, dir.0.join("moved")).unwrap();
+                fs::write(&path, "someone else's").unwrap();
+            },
+        };
+
+        write_new(file, &path, b"# Handoff\n").unwrap_err();
+
+        assert_eq!(fs::read(&path).unwrap(), b"someone else's");
+    }
+
+    // These only examine paths, so no device is ever opened.
+    #[cfg(windows)]
+    #[test]
+    fn recognizes_windows_devices() {
+        for path in [
+            "NUL",
+            "nul",
+            "NUL.txt",
+            "nul.tar.gz",
+            "NUL .txt",
+            "NUL.",
+            "NUL ",
+            "NUL:",
+            "NUL::$DATA",
+            r"dir\NUL",
+            "dir/nul.md",
+            r"C:\dir\CON",
+            "C:AUX",
+            "PRN",
+            "CONIN$",
+            "conout$",
+            "COM0",
+            "com1.md",
+            "COM¹",
+            "LPT9",
+            r"\\.\NUL",
+            "//./PhysicalDrive0",
+            r"\\.\C:\dir\h.md",
+            r"\\?\GLOBALROOT\Device\Null",
+            r"\\?\PhysicalDrive0",
+            r"\\?\pipe\relay",
+            r"\\?\C:\dir\NUL",
+            r"\??\C:\dir\h.md",
+            r"\\server\pipe\relay",
+            r"\\?\UNC\server\PIPE\relay",
+            r"\\server\mailslot\relay",
+        ] {
+            assert!(names_device(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_ordinary_windows_paths() {
+        for path in [
+            "h.md",
+            r"..\h.md",
+            "dir/h.md",
+            r"C:\dir\h.md",
+            "C:h.md",
+            "NULL",
+            "nul_.txt",
+            ".nul",
+            "my.nul",
+            "console.md",
+            "COM10",
+            "LPT.md",
+            r"\\server\share\h.md",
+            r"\\?\C:\dir\h.md",
+            r"\\?\UNC\server\share\h.md",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\h.md",
+        ] {
+            assert!(!names_device(Path::new(path)), "{path}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn has_no_device_names_outside_windows() {
+        for path in ["NUL", "NUL.txt", r"\\.\NUL"] {
+            assert!(!names_device(Path::new(path)), "{path}");
+        }
     }
 
     #[test]
