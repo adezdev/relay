@@ -1,8 +1,92 @@
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
+const HELP: &str = "\
+Print a handoff for the Git repository in the current directory.
+
+Usage: relay [OPTIONS]
+
+Options:
+  --goal <text>  Fill in the Goal section
+  --next <text>  Add an item to Next steps (repeatable)
+  --help         Print this help
+  --version      Print the version
+";
+
+/// What the user wrote for the handoff, already made printable.
+#[derive(Debug, Default, PartialEq)]
+struct Notes {
+    goal: Option<String>,
+    next: Vec<String>,
+}
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq)]
+enum Request {
+    Handoff(Notes),
+    Help,
+    Version,
+}
+
+/// Parses the arguments after the program name, from left to right. `--help`
+/// and `--version` take effect as soon as they're reached.
+fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Request, String> {
+    let mut args = args.into_iter();
+    let mut notes = Notes::default();
+    while let Some(arg) = args.next() {
+        // A value that looks like an option means the real value was left out.
+        let mut value = |option: &str| {
+            let value = args
+                .next()
+                .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
+                .ok_or_else(|| format!("{option} needs a value"))?;
+            let text = printable(value.as_encoded_bytes());
+            if value.to_string_lossy().trim().is_empty() {
+                return Err(format!("{option} needs a value that isn't blank"));
+            }
+            Ok(text)
+        };
+
+        match arg.to_str() {
+            Some("--help") => return Ok(Request::Help),
+            Some("--version") => return Ok(Request::Version),
+            Some("--goal") => {
+                if notes.goal.replace(value("--goal")?).is_some() {
+                    return Err("--goal can only be given once".to_string());
+                }
+            }
+            Some("--next") => notes.next.push(value("--next")?),
+            _ => {
+                let kind = if arg.as_encoded_bytes().starts_with(b"-") {
+                    "unknown option"
+                } else {
+                    "unexpected argument"
+                };
+                let arg = printable(arg.as_encoded_bytes());
+                return Err(format!("{kind}: {arg}"));
+            }
+        }
+    }
+    Ok(Request::Handoff(notes))
+}
+
 fn main() -> ExitCode {
-    match handoff(Path::new(".")) {
+    let request = match parse_args(std::env::args_os().skip(1)) {
+        Ok(request) => request,
+        Err(message) => {
+            eprintln!("relay: {message}\nRun `relay --help` for usage.");
+            // The usual exit code for a command line that can't be understood.
+            return ExitCode::from(2);
+        }
+    };
+
+    let output = match request {
+        Request::Help => Ok(HELP.to_string()),
+        Request::Version => Ok(format!("relay {}\n", env!("CARGO_PKG_VERSION"))),
+        Request::Handoff(notes) => handoff(Path::new("."), &notes),
+    };
+    match output {
         Ok(text) => {
             print!("{text}");
             ExitCode::SUCCESS
@@ -43,6 +127,52 @@ fn current_branch(dir: &Path) -> Result<Option<String>, String> {
     // Git prints nothing when HEAD is detached.
     let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!name.is_empty()).then_some(name))
+}
+
+/// The name of the repository containing `dir`, already made printable.
+///
+/// This is the name of the root of the working tree. Without a working tree,
+/// it's the name of the directory holding `.git`, or of a bare repository
+/// without its `.git` suffix.
+fn project_name(dir: &Path) -> Result<String, String> {
+    let run = |args: &[&str]| {
+        let output = git(dir)
+            .arg("rev-parse")
+            .args(args)
+            .output()
+            .map_err(|error| format!("could not run git: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "could not read the Git repository root: {}",
+                stderr.trim()
+            ));
+        }
+        Ok(output.stdout)
+    };
+
+    let inside_work_tree = run(&["--is-inside-work-tree"])?.trim_ascii() == b"true";
+    let output = if inside_work_tree {
+        run(&["--show-toplevel"])?
+    } else {
+        run(&["--path-format=absolute", "--git-common-dir"])?
+    };
+    // Remove only Git's newline: a directory name can end in whitespace.
+    let path = output.strip_suffix(b"\n").unwrap_or(&output);
+
+    // Git separates directories with `/`, including on Windows.
+    let mut parts = path.rsplit(|&byte| byte == b'/');
+    let mut name = parts.next().unwrap_or_default();
+    if !inside_work_tree {
+        if name == b".git" {
+            name = parts.next().unwrap_or_default();
+        } else {
+            name = name.strip_suffix(b".git").unwrap_or(name);
+        }
+    }
+
+    // A filesystem root has no name of its own, so show its path.
+    Ok(printable(if name.is_empty() { path } else { name }))
 }
 
 /// How many commits the handoff lists under "Recent commits".
@@ -213,9 +343,9 @@ fn parse_status(output: &[u8]) -> Result<WorkingTree, String> {
     Ok(tree)
 }
 
-/// A filename with control characters, text-reordering characters, and bytes
-/// that aren't UTF-8 written as escapes. Backslashes are doubled so that an
-/// escape can't be confused with the same characters in a name.
+/// Text such as a filename, with control characters, text-reordering characters,
+/// and bytes that aren't UTF-8 written as escapes. Backslashes are doubled so that an
+/// escape can't be confused with the same characters in the original.
 fn printable(path: &[u8]) -> String {
     let mut name = String::new();
     for chunk in path.utf8_chunks() {
@@ -251,11 +381,18 @@ fn code_span(text: &str) -> String {
 }
 
 /// The handoff for the repository containing `dir`.
-fn handoff(dir: &Path) -> Result<String, String> {
+fn handoff(dir: &Path, notes: &Notes) -> Result<String, String> {
     let branch = current_branch(dir)?;
+    let project = project_name(dir)?;
     let commits = recent_commits(dir)?;
     let tree = working_tree(dir)?;
-    Ok(render(branch.as_deref(), &commits, tree.as_ref()))
+    Ok(render(
+        &project,
+        branch.as_deref(),
+        &commits,
+        tree.as_ref(),
+        notes,
+    ))
 }
 
 /// A commit as Markdown: its short hash, then its subject if it has one.
@@ -296,7 +433,31 @@ fn describe_tree(tree: Option<&WorkingTree>) -> String {
 /// The handoff to fill in when switching AI coding assistants.
 ///
 /// `commits` is newest first, starting with the commit at HEAD.
-fn render(branch: Option<&str>, commits: &[Commit], tree: Option<&WorkingTree>) -> String {
+fn render(
+    project: &str,
+    branch: Option<&str>,
+    commits: &[Commit],
+    tree: Option<&WorkingTree>,
+    notes: &Notes,
+) -> String {
+    let project = code_span(project);
+
+    // Each filled section brings the blank line that precedes its text.
+    let goal = match &notes.goal {
+        Some(goal) => format!("\n{}\n", code_span(goal)),
+        None => String::new(),
+    };
+    let next = if notes.next.is_empty() {
+        String::new()
+    } else {
+        let items = notes
+            .next
+            .iter()
+            .map(|step| format!("- {}\n", code_span(step)))
+            .collect::<String>();
+        format!("\n{items}")
+    };
+
     let branch = match branch {
         Some(name) => format!("Branch: {}", code_span(name)),
         None => "Branch: none (detached HEAD)".to_string(),
@@ -325,8 +486,10 @@ fn render(branch: Option<&str>, commits: &[Commit], tree: Option<&WorkingTree>) 
 # Handoff
 
 ## Goal
-
+{goal}
 ## Current state
+
+Project: {project}
 
 {branch}
 
@@ -341,7 +504,7 @@ fn render(branch: Option<&str>, commits: &[Commit], tree: Option<&WorkingTree>) 
 {tree}
 
 ## Next steps
-
+{next}
 ## Notes
 "
     )
@@ -433,11 +596,12 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().to_string()
     }
 
-    /// The whole handoff with `state` under "Current state" and `recent` under
-    /// "Recent commits".
-    fn expected(state: &str, recent: &str) -> String {
+    /// The whole handoff for the repository at `root`, with `state` under
+    /// "Current state" and `recent` under "Recent commits".
+    fn expected(root: &Path, state: &str, recent: &str) -> String {
+        let project = root.file_name().unwrap().to_str().unwrap();
         format!(
-            "# Handoff\n\n## Goal\n\n## Current state\n\n{state}\n\n\
+            "# Handoff\n\n## Goal\n\n## Current state\n\nProject: `{project}`\n\n{state}\n\n\
              ### Recent commits\n\n{recent}\n\n\
              ### Working tree\n\nWorking tree clean\n\n## Next steps\n\n## Notes\n"
         )
@@ -456,8 +620,9 @@ mod tests {
         let hash = short_head(&dir.0);
 
         assert_eq!(
-            handoff(&dir.0),
+            handoff(&dir.0, &Notes::default()),
             Ok(expected(
+                &dir.0,
                 &format!("Branch: `main`\n\nCommit: `{hash}` `Add the second thing`"),
                 &format!("- `{hash}` `Add the second thing`\n- `{first}` `initial`")
             ))
@@ -473,8 +638,9 @@ mod tests {
         run_git(&dir.0, &["checkout", "--quiet", "--detach", "HEAD~1"]);
 
         assert_eq!(
-            handoff(&dir.0),
+            handoff(&dir.0, &Notes::default()),
             Ok(expected(
+                &dir.0,
                 &format!("Branch: none (detached HEAD)\n\nCommit: `{hash}` `initial`"),
                 &format!("- `{hash}` `initial`")
             ))
@@ -486,8 +652,9 @@ mod tests {
         let dir = empty_repo("unborn", "main");
 
         assert_eq!(
-            handoff(&dir.0),
+            handoff(&dir.0, &Notes::default()),
             Ok(expected(
+                &dir.0,
                 "Branch: `main`\n\nCommit: No commits yet",
                 "No recent commits"
             ))
@@ -544,7 +711,7 @@ mod tests {
         )
         .unwrap();
 
-        let error = handoff(&dir.0).unwrap_err();
+        let error = handoff(&dir.0, &Notes::default()).unwrap_err();
 
         assert!(error.starts_with("could not read the Git commit:"));
     }
@@ -555,8 +722,9 @@ mod tests {
         let dir = empty_repo("backtick", "fix/`quoted`");
 
         assert_eq!(
-            handoff(&dir.0),
+            handoff(&dir.0, &Notes::default()),
             Ok(expected(
+                &dir.0,
                 "Branch: ``` fix/`quoted` ```\n\nCommit: No commits yet",
                 "No recent commits"
             ))
@@ -568,7 +736,7 @@ mod tests {
         let dir = empty_repo("subject", "main");
         commit(&dir.0, "Escape `code` <!-- here");
 
-        let text = handoff(&dir.0).unwrap();
+        let text = handoff(&dir.0, &Notes::default()).unwrap();
 
         // Both the current commit and the list item are wrapped.
         assert!(text.contains("``` Escape `code` <!-- here ```\n\n### Recent commits"));
@@ -606,8 +774,15 @@ mod tests {
     #[test]
     fn renders_the_branch_under_current_state() {
         assert_eq!(
-            render(Some("main"), &[], Some(&WorkingTree::default())),
+            render(
+                "relay",
+                Some("main"),
+                &[],
+                Some(&WorkingTree::default()),
+                &Notes::default()
+            ),
             expected(
+                Path::new("relay"),
                 "Branch: `main`\n\nCommit: No commits yet",
                 "No recent commits"
             )
@@ -617,8 +792,8 @@ mod tests {
     #[test]
     fn renders_detached_head_under_current_state() {
         assert!(
-            render(None, &[], None)
-                .contains("## Current state\n\nBranch: none (detached HEAD)\n\n")
+            render("relay", None, &[], None, &Notes::default())
+                .contains("Project: `relay`\n\nBranch: none (detached HEAD)\n\n")
         );
     }
 
@@ -768,7 +943,7 @@ mod tests {
             .unwrap();
         let before = fs::read(dir.0.join(".git/index")).unwrap();
 
-        handoff(&dir.0).unwrap();
+        handoff(&dir.0, &Notes::default()).unwrap();
 
         assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), before);
     }
@@ -778,7 +953,7 @@ mod tests {
         let dir = empty_repo("section", "main");
         write(&dir.0, "a`b", "do not copy this\n");
 
-        let text = handoff(&dir.0).unwrap();
+        let text = handoff(&dir.0, &Notes::default()).unwrap();
 
         assert!(text.contains(
             "No recent commits\n\n### Working tree\n\nUntracked:\n\n- `` a`b ``\n\n## Next steps"
@@ -791,7 +966,7 @@ mod tests {
         let dir = TempDir::new("bare");
         run_git(&dir.0, &["init", "--quiet", "--bare"]);
 
-        let text = handoff(&dir.0).unwrap();
+        let text = handoff(&dir.0, &Notes::default()).unwrap();
 
         assert!(text.contains("### Working tree\n\nNo working tree\n\n"));
     }
@@ -817,5 +992,157 @@ mod tests {
         for output in [&b"M  file"[..], b"M\0", b"M  \0", b"R  new\0"] {
             assert!(parse_status(output).is_err(), "{output:?}");
         }
+    }
+
+    // Regression test: control characters in a subject must not reach the
+    // terminal, and reordering characters must not disguise the text.
+    #[test]
+    fn makes_control_characters_in_commit_subjects_visible() {
+        let dir = empty_repo("control-subject", "main");
+        commit(&dir.0, "a\x1b[31m\rb\x07\t\u{9b}\u{202e}c\\n");
+        let escaped = r"a\u{1b}[31m\rb\u{7}\t\u{9b}\u{202e}c\\n";
+
+        assert_eq!(subjects(&dir.0), [escaped]);
+        let text = handoff(&dir.0, &Notes::default()).unwrap();
+        assert!(text.contains(&format!("`{escaped}`")));
+        assert!(!text.contains(['\x1b', '\r', '\x07', '\t', '\u{9b}', '\u{202e}']));
+    }
+
+    fn parse(args: &[&str]) -> Result<Request, String> {
+        parse_args(args.iter().map(OsString::from))
+    }
+
+    fn notes(goal: Option<&str>, next: &[&str]) -> Notes {
+        Notes {
+            goal: goal.map(str::to_string),
+            next: next.iter().map(|step| step.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn parses_no_arguments_as_an_empty_handoff() {
+        assert_eq!(parse(&[]), Ok(Request::Handoff(Notes::default())));
+    }
+
+    #[test]
+    fn parses_a_goal_and_next_steps_in_order() {
+        assert_eq!(
+            parse(&["--next", "one", "--goal", "ship it", "--next", "- two"]),
+            Ok(Request::Handoff(notes(Some("ship it"), &["one", "- two"])))
+        );
+    }
+
+    #[test]
+    fn parses_help_and_version() {
+        assert_eq!(parse(&["--help"]), Ok(Request::Help));
+        assert_eq!(parse(&["--version"]), Ok(Request::Version));
+        assert_eq!(parse(&["--goal", "x", "--help"]), Ok(Request::Help));
+    }
+
+    #[test]
+    fn rejects_missing_values() {
+        for option in ["--goal", "--next"] {
+            let missing = Err(format!("{option} needs a value"));
+            assert_eq!(parse(&[option]), missing);
+            assert_eq!(parse(&[option, "--next", "x"]), missing);
+            assert_eq!(parse(&[option, "--help"]), missing);
+        }
+    }
+
+    #[test]
+    fn rejects_empty_and_blank_values() {
+        for option in ["--goal", "--next"] {
+            for value in ["", "   ", "\t\n"] {
+                assert_eq!(
+                    parse(&[option, value]),
+                    Err(format!("{option} needs a value that isn't blank")),
+                    "{value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_a_second_goal() {
+        assert_eq!(
+            parse(&["--goal", "a", "--goal", "b"]),
+            Err("--goal can only be given once".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_stray_arguments() {
+        for (arg, error) in [
+            ("--nope", "unknown option: --nope"),
+            ("-h", "unknown option: -h"),
+            ("--goal=x", "unknown option: --goal=x"),
+            ("stray", "unexpected argument: stray"),
+            ("--a\x1b[2J", r"unknown option: --a\u{1b}[2J"),
+        ] {
+            assert_eq!(parse(&[arg]), Err(error.to_string()));
+        }
+    }
+
+    #[test]
+    fn renders_user_text_literally() {
+        let request = parse(&[
+            "--goal",
+            "# not a `heading`\n\n## Notes",
+            "--next",
+            "<!-- [link](x) \x1b[31m\u{202e}",
+        ]);
+        let Ok(Request::Handoff(notes)) = request else {
+            panic!("{request:?}");
+        };
+
+        let text = render("a`b", None, &[], None, &notes);
+
+        assert!(text.contains("## Goal\n\n``` # not a `heading`\\n\\n## Notes ```\n\n## Current"));
+        assert!(text.contains("Project: `` a`b ``\n\n"));
+        assert!(
+            text.ends_with(
+                "## Next steps\n\n- `<!-- [link](x) \\u{1b}[31m\\u{202e}`\n\n## Notes\n"
+            )
+        );
+    }
+
+    /// A repository in a directory called `name`, inside a temp directory.
+    fn named_repo(name: &str) -> (TempDir, PathBuf) {
+        let parent = TempDir::new("named");
+        let root = parent.0.join(name);
+        fs::create_dir(&root).unwrap();
+        run_git(&root, &["init", "--quiet"]);
+        (parent, root)
+    }
+
+    #[test]
+    fn names_the_project_after_the_root_from_a_nested_directory() {
+        let (_parent, root) = named_repo("My `caf\u{e9}` app");
+        let nested = root.join("src/deeply/nested");
+        fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(project_name(&root), Ok("My `caf\u{e9}` app".to_string()));
+        assert_eq!(project_name(&nested), project_name(&root));
+    }
+
+    #[test]
+    fn names_the_project_from_inside_the_git_directory() {
+        let (_parent, root) = named_repo("inside");
+
+        assert_eq!(
+            project_name(&root.join(".git/refs")),
+            Ok("inside".to_string())
+        );
+    }
+
+    #[test]
+    fn names_a_bare_repository_without_its_suffix() {
+        let parent = TempDir::new("bare-name");
+        run_git(&parent.0, &["init", "--quiet", "--bare", "tool.git"]);
+
+        assert_eq!(
+            project_name(&parent.0.join("tool.git")),
+            Ok("tool".to_string())
+        );
     }
 }
