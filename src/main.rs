@@ -16,14 +16,15 @@ fn main() -> ExitCode {
 
 /// A `git` command that runs in `dir`.
 ///
-/// `GIT_DIR` and `GIT_WORK_TREE` are removed so they can't point Git at a
-/// different repository from the one containing `dir`.
+/// `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` are removed so they can't
+/// point Git at a different repository or index from those of `dir`.
 fn git(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(dir)
         .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE");
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
     command
 }
 
@@ -108,9 +109,141 @@ fn recent_commits(dir: &Path) -> Result<Vec<Commit>, String> {
         .collect()
 }
 
+/// Filenames with uncommitted changes, relative to the repository root and
+/// already made printable. A file can be both staged and unstaged.
+#[derive(Debug, Default, PartialEq)]
+struct WorkingTree {
+    staged: Vec<String>,
+    unstaged: Vec<String>,
+    conflicted: Vec<String>,
+    untracked: Vec<String>,
+}
+
+/// The uncommitted changes in `dir`, or `None` if it has no working tree, as in
+/// a bare repository or inside `.git`.
+fn working_tree(dir: &Path) -> Result<Option<WorkingTree>, String> {
+    let run = |args: &[&str]| {
+        let output = git(dir)
+            .args(args)
+            .output()
+            .map_err(|error| format!("could not run git: {error}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!(
+                "could not read the Git working tree: {}",
+                stderr.trim()
+            ));
+        }
+        Ok(output.stdout)
+    };
+
+    // `git status` fails without a working tree.
+    if run(&["rev-parse", "--is-inside-work-tree"])?.trim_ascii() == b"false" {
+        return Ok(None);
+    }
+
+    let status = run(&[
+        // Don't let `status` rewrite the index to refresh it.
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ])?;
+    parse_status(&status).map(Some)
+}
+
+/// Parses the output of `git status --porcelain=v1 -z`.
+///
+/// Each entry is `XY path`, ended by NUL, where `X` is the staged status and `Y`
+/// the unstaged one. A rename or copy is followed by a second NUL-terminated
+/// field holding the original path.
+fn parse_status(output: &[u8]) -> Result<WorkingTree, String> {
+    const UNEXPECTED: &str =
+        "could not read the Git working tree: unexpected output from git status";
+
+    let mut tree = WorkingTree::default();
+    if output.is_empty() {
+        return Ok(tree);
+    }
+
+    let mut fields = output
+        .strip_suffix(b"\0")
+        .ok_or(UNEXPECTED)?
+        .split(|&b| b == 0);
+    while let Some(entry) = fields.next() {
+        let [x, y, b' ', path @ ..] = entry else {
+            return Err(UNEXPECTED.to_string());
+        };
+        let (x, y) = (*x, *y);
+        if path.is_empty() {
+            return Err(UNEXPECTED.to_string());
+        }
+        let name = printable(path);
+
+        // The original path must be consumed even though it isn't an entry.
+        let renamed = |status| matches!(status, b'R' | b'C');
+        let original = if renamed(x) || renamed(y) {
+            Some(printable(fields.next().ok_or(UNEXPECTED)?))
+        } else {
+            None
+        };
+        let describe = |status| match &original {
+            Some(original) if renamed(status) => {
+                format!("{} -> {}", code_span(original), code_span(&name))
+            }
+            _ => code_span(&name),
+        };
+
+        match (x, y) {
+            (b'?', b'?') => tree.untracked.push(describe(x)),
+            // Unmerged: the columns describe the two sides of a merge.
+            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D') => {
+                tree.conflicted.push(describe(x));
+            }
+            _ => {
+                if x != b' ' {
+                    tree.staged.push(describe(x));
+                }
+                if y != b' ' {
+                    tree.unstaged.push(describe(y));
+                }
+            }
+        }
+    }
+    Ok(tree)
+}
+
+/// A filename with control characters, text-reordering characters, and bytes
+/// that aren't UTF-8 written as escapes. Backslashes are doubled so that an
+/// escape can't be confused with the same characters in a name.
+fn printable(path: &[u8]) -> String {
+    let mut name = String::new();
+    for chunk in path.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            let hidden = character.is_control()
+                || matches!(
+                    character,
+                    '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                );
+            if hidden || character == '\\' {
+                name.extend(character.escape_default());
+            } else {
+                name.push(character);
+            }
+        }
+        for byte in chunk.invalid() {
+            name.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    name
+}
+
 /// `text` as a Markdown inline code span, even if it contains backticks.
 fn code_span(text: &str) -> String {
-    if text.contains('`') {
+    // Markdown drops one space from each end if both ends have one.
+    let spaced = text.starts_with(' ') && text.ends_with(' ');
+    if text.contains('`') || spaced {
         let fence = "`".repeat(text.matches('`').count() + 1);
         format!("{fence} {text} {fence}")
     } else {
@@ -122,7 +255,8 @@ fn code_span(text: &str) -> String {
 fn handoff(dir: &Path) -> Result<String, String> {
     let branch = current_branch(dir)?;
     let commits = recent_commits(dir)?;
-    Ok(render(branch.as_deref(), &commits))
+    let tree = working_tree(dir)?;
+    Ok(render(branch.as_deref(), &commits, tree.as_ref()))
 }
 
 /// A commit as Markdown: its short hash, then its subject if it has one.
@@ -135,10 +269,35 @@ fn describe(commit: &Commit) -> String {
     }
 }
 
+/// The body of the "Working tree" subsection.
+fn describe_tree(tree: Option<&WorkingTree>) -> String {
+    let Some(tree) = tree else {
+        return "No working tree".to_string();
+    };
+
+    let groups = [
+        ("Staged", &tree.staged),
+        ("Unstaged", &tree.unstaged),
+        ("Conflicted", &tree.conflicted),
+        ("Untracked", &tree.untracked),
+    ];
+    let listed = groups
+        .iter()
+        .filter(|(_, files)| !files.is_empty())
+        .map(|(title, files)| format!("{title}:\n\n- {}", files.join("\n- ")))
+        .collect::<Vec<_>>();
+
+    if listed.is_empty() {
+        "Working tree clean".to_string()
+    } else {
+        listed.join("\n\n")
+    }
+}
+
 /// The handoff to fill in when switching AI coding assistants.
 ///
 /// `commits` is newest first, starting with the commit at HEAD.
-fn render(branch: Option<&str>, commits: &[Commit]) -> String {
+fn render(branch: Option<&str>, commits: &[Commit], tree: Option<&WorkingTree>) -> String {
     let branch = match branch {
         Some(name) => format!("Branch: {}", code_span(name)),
         None => "Branch: none (detached HEAD)".to_string(),
@@ -159,6 +318,8 @@ fn render(branch: Option<&str>, commits: &[Commit]) -> String {
             .join("\n")
     };
 
+    let tree = describe_tree(tree);
+
     // The blank line keeps Markdown from joining the two into one line.
     format!(
         "\
@@ -175,6 +336,10 @@ fn render(branch: Option<&str>, commits: &[Commit]) -> String {
 ### Recent commits
 
 {recent}
+
+### Working tree
+
+{tree}
 
 ## Next steps
 
@@ -222,6 +387,14 @@ mod tests {
     fn empty_repo(label: &str, branch: &str) -> TempDir {
         let dir = TempDir::new(label);
         run_git(&dir.0, &["init", "--quiet", "--initial-branch", branch]);
+        // Don't depend on the machine's rename, line-ending, or ignore settings.
+        for [key, value] in [
+            ["status.renames", "true"],
+            ["core.autocrlf", "false"],
+            ["core.excludesFile", ".git/no-global-excludes"],
+        ] {
+            run_git(&dir.0, &["config", key, value]);
+        }
         dir
     }
 
@@ -266,7 +439,8 @@ mod tests {
     fn expected(state: &str, recent: &str) -> String {
         format!(
             "# Handoff\n\n## Goal\n\n## Current state\n\n{state}\n\n\
-             ### Recent commits\n\n{recent}\n\n## Next steps\n\n## Notes\n"
+             ### Recent commits\n\n{recent}\n\n\
+             ### Working tree\n\nWorking tree clean\n\n## Next steps\n\n## Notes\n"
         )
     }
 
@@ -399,7 +573,7 @@ mod tests {
 
         // Both the current commit and the list item are wrapped.
         assert!(text.contains("``` Escape `code` <!-- here ```\n\n### Recent commits"));
-        assert!(text.contains("``` Escape `code` <!-- here ```\n\n## Next steps"));
+        assert!(text.contains("``` Escape `code` <!-- here ```\n\n### Working tree"));
     }
 
     #[test]
@@ -433,7 +607,7 @@ mod tests {
     #[test]
     fn renders_the_branch_under_current_state() {
         assert_eq!(
-            render(Some("main"), &[]),
+            render(Some("main"), &[], Some(&WorkingTree::default())),
             expected(
                 "Branch: `main`\n\nCommit: No commits yet",
                 "No recent commits"
@@ -443,6 +617,206 @@ mod tests {
 
     #[test]
     fn renders_detached_head_under_current_state() {
-        assert!(render(None, &[]).contains("## Current state\n\nBranch: none (detached HEAD)\n\n"));
+        assert!(
+            render(None, &[], None)
+                .contains("## Current state\n\nBranch: none (detached HEAD)\n\n")
+        );
+    }
+
+    fn write(dir: &Path, name: &str, contents: &str) {
+        let path = dir.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn commit_files(dir: &Path, names: &[&str]) {
+        for name in names {
+            write(dir, name, &format!("original contents of {name}\n"));
+        }
+        run_git(dir, &["add", "--all"]);
+        commit(dir, "add files");
+    }
+
+    fn changes(dir: &Path) -> WorkingTree {
+        working_tree(dir).unwrap().unwrap()
+    }
+
+    fn spans(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| code_span(name)).collect()
+    }
+
+    #[test]
+    fn separates_staged_unstaged_and_untracked_files() {
+        let dir = empty_repo("groups", "main");
+        commit_files(&dir.0, &["both", "staged", "unstaged"]);
+        write(&dir.0, "staged", "changed\n");
+        write(&dir.0, "both", "changed\n");
+        run_git(&dir.0, &["add", "staged", "both"]);
+        write(&dir.0, "both", "changed again\n");
+        write(&dir.0, "unstaged", "changed\n");
+        write(&dir.0, "new dir/caf\u{e9} file", "new\n");
+
+        assert_eq!(
+            changes(&dir.0),
+            WorkingTree {
+                staged: spans(&["both", "staged"]),
+                unstaged: spans(&["both", "unstaged"]),
+                conflicted: Vec::new(),
+                untracked: spans(&["new dir/caf\u{e9} file"]),
+            }
+        );
+    }
+
+    #[test]
+    fn lists_renames_and_deletions() {
+        let dir = empty_repo("renames", "main");
+        commit_files(&dir.0, &["gone", "old name", "removed"]);
+        run_git(&dir.0, &["mv", "old name", "new name"]);
+        run_git(&dir.0, &["rm", "--quiet", "removed"]);
+        fs::remove_file(dir.0.join("gone")).unwrap();
+        // The entry after a rename shows that the original path was consumed.
+        write(&dir.0, "untracked", "new\n");
+
+        assert_eq!(
+            changes(&dir.0),
+            WorkingTree {
+                staged: vec!["`old name` -> `new name`".into(), "`removed`".into()],
+                unstaged: spans(&["gone"]),
+                conflicted: Vec::new(),
+                untracked: spans(&["untracked"]),
+            }
+        );
+    }
+
+    #[test]
+    fn lists_a_rename_that_is_not_staged() {
+        let dir = empty_repo("unstaged-rename", "main");
+        commit_files(&dir.0, &["before"]);
+        fs::rename(dir.0.join("before"), dir.0.join("after")).unwrap();
+        run_git(&dir.0, &["add", "--intent-to-add", "after"]);
+
+        let tree = changes(&dir.0);
+
+        assert_eq!(tree.unstaged, ["`before` -> `after`"]);
+        assert!(tree.staged.is_empty());
+    }
+
+    #[test]
+    fn lists_conflicts_apart_from_other_changes() {
+        let dir = empty_repo("conflict", "main");
+        commit_files(&dir.0, &["edited", "deleted"]);
+        run_git(&dir.0, &["checkout", "--quiet", "-b", "other"]);
+        write(&dir.0, "edited", "theirs\n");
+        write(&dir.0, "deleted", "theirs\n");
+        write(&dir.0, "added", "theirs\n");
+        run_git(&dir.0, &["add", "--all"]);
+        commit(&dir.0, "theirs");
+        run_git(&dir.0, &["checkout", "--quiet", "main"]);
+        write(&dir.0, "edited", "ours\n");
+        write(&dir.0, "added", "ours\n");
+        run_git(&dir.0, &["rm", "--quiet", "deleted"]);
+        run_git(&dir.0, &["add", "--all"]);
+        commit(&dir.0, "ours");
+        let merge = git(&dir.0)
+            .args(["-c", "user.name=relay test"])
+            .args(["-c", "user.email=test@example.invalid"])
+            .args(["merge", "--quiet", "other"])
+            .output()
+            .unwrap();
+        assert_eq!(merge.status.code(), Some(1), "expected a conflict");
+
+        assert_eq!(
+            changes(&dir.0),
+            WorkingTree {
+                conflicted: spans(&["added", "deleted", "edited"]),
+                ..WorkingTree::default()
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_every_unmerged_status() {
+        for status in ["DD", "AU", "UD", "UA", "DU", "AA", "UU"] {
+            let tree = parse_status(format!("{status} file\0").as_bytes()).unwrap();
+
+            let expected = WorkingTree {
+                conflicted: spans(&["file"]),
+                ..WorkingTree::default()
+            };
+            assert_eq!(tree, expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn leaves_out_ignored_files() {
+        let dir = empty_repo("ignored", "main");
+        write(&dir.0, ".gitignore", "secret\n");
+        write(&dir.0, "secret", "hidden\n");
+
+        assert_eq!(changes(&dir.0).untracked, spans(&[".gitignore"]));
+    }
+
+    #[test]
+    fn does_not_rewrite_the_index() {
+        let dir = empty_repo("read-only", "main");
+        commit_files(&dir.0, &["file"]);
+        // A new modification time makes a plain `git status` refresh the index.
+        fs::File::options()
+            .write(true)
+            .open(dir.0.join("file"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        let before = fs::read(dir.0.join(".git/index")).unwrap();
+
+        handoff(&dir.0).unwrap();
+
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), before);
+    }
+
+    #[test]
+    fn puts_the_working_tree_under_current_state_without_contents() {
+        let dir = empty_repo("section", "main");
+        write(&dir.0, "a`b", "do not copy this\n");
+
+        let text = handoff(&dir.0).unwrap();
+
+        assert!(text.contains(
+            "No recent commits\n\n### Working tree\n\nUntracked:\n\n- `` a`b ``\n\n## Next steps"
+        ));
+        assert!(!text.contains("do not copy this"));
+    }
+
+    #[test]
+    fn reports_no_working_tree_in_a_bare_repository() {
+        let dir = TempDir::new("bare");
+        run_git(&dir.0, &["init", "--quiet", "--bare"]);
+
+        let text = handoff(&dir.0).unwrap();
+
+        assert!(text.contains("### Working tree\n\nNo working tree\n\n"));
+    }
+
+    // Windows can't create most of these names, so this parses them directly.
+    #[test]
+    fn makes_control_characters_in_names_visible() {
+        let tree = parse_status(b"?? a\x1b[31m\nb\t\x7f\xc2\x9b\xe2\x80\xae\xff\\n\0").unwrap();
+
+        assert_eq!(
+            tree.untracked,
+            [r"`a\u{1b}[31m\nb\t\u{7f}\u{9b}\u{202e}\xff\\n`"]
+        );
+    }
+
+    #[test]
+    fn keeps_spaces_at_both_ends_of_a_name() {
+        assert_eq!(code_span(" a "), "`  a  `");
+    }
+
+    #[test]
+    fn rejects_malformed_status_output() {
+        for output in [&b"M  file"[..], b"M\0", b"M  \0", b"R  new\0"] {
+            assert!(parse_status(output).is_err(), "{output:?}");
+        }
     }
 }
