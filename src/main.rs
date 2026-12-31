@@ -102,8 +102,7 @@ fn recent_commits(dir: &Path) -> Result<Vec<Commit>, String> {
                 .ok_or("could not read the Git commit: unexpected output from git log")?;
             Ok(Commit {
                 short_hash: short_hash.to_string(),
-                // A lone carriage return would start a new Markdown line.
-                subject: subject.replace('\r', " "),
+                subject: printable(subject.as_bytes()),
             })
         })
         .collect()
