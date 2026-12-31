@@ -133,12 +133,12 @@ text from the repository is formatted as inline code, with control and text-reor
 
 ## platform status
 
-as of version 1.0.0:
+as of version 1.0.1:
 
 | platform | toolchain | result |
 | --- | --- | --- |
-| windows 11 | rust 1.100.1, git 2.56.1 | all 57 tests pass |
-| arch linux under wsl | rust 1.99.1, git 2.56.1 | all 56 tests for this platform pass |
+| windows 11 | rust 1.100.1, git 2.56.1 | all 59 tests pass |
+| arch linux under wsl | rust 1.99.1, git 2.56.1 | all 57 tests for this platform pass |
 
 those are local results. [github actions](https://github.com/adezdev/relay/actions) checks formatting, clippy, and tests on windows and linux. macos isn't tested.
 
